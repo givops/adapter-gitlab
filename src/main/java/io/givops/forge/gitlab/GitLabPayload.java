@@ -55,6 +55,18 @@ final class GitLabPayload {
                         : new PipelineCoverage(PipelineCoverageState.UNKNOWN, "not_observed"));
     }
 
+    /** Completes a listed merge request with the values that its list row leaves out. */
+    static ChangeRequest complete(ChangeRequest listed, GitLabGroupedReads.MergeRequest current, Instant observedAt) {
+        return new ChangeRequest(listed.key(), listed.providerId(), listed.webUrl(), listed.title(), listed.description(),
+                listed.state(), listed.draft(), listed.sourceProjectId(), listed.targetProjectId(), listed.sourceBranch(),
+                listed.targetBranch(), listed.sha(), listed.mergeCommitSha(), listed.squashCommitSha(), listed.author(),
+                listed.assignees(), listed.reviewers(), listed.labels(), listed.createdAt(), listed.updatedAt(),
+                listed.mergedAt(), listed.closedAt(), current.headPipeline(), observedAt,
+                "opened".equals(listed.state()) ? signals(current.unresolvedDiscussions(), current.approvedBy(), true,
+                        current.mergeStatus(), current.headPipeline()) : null,
+                listed.lifecycle(), listed.pipelines(), listed.pipelineCandidates(), listed.pipelineCoverage());
+    }
+
     static ChangeRequestLifecycle lifecycle(String state) {
         return switch (state) {
             case "opened", "locked" -> ChangeRequestLifecycle.OPEN;
@@ -163,7 +175,7 @@ final class GitLabPayload {
         throw GitLabErrors.invalidResponse();
     }
 
-    private static Instant instant(JsonNode node, String name) {
+    static Instant instant(JsonNode node, String name) {
         String value = text(node, name, false);
         if (value == null) {
             return null;
@@ -224,7 +236,7 @@ final class GitLabPayload {
         return new Person(id(node, "id", true), text(node, "username", false), text(node, "name", false));
     }
 
-    private static boolean missing(JsonNode node) {
+    static boolean missing(JsonNode node) {
         return node == null || node.isNull();
     }
 }

@@ -21,7 +21,7 @@ public final class GitLabForgeDefinition implements ForgeProviderDefinition {
     @Override public List<String> capabilities() {
         return List.of("forge.read", "forge.open-change-requests", "forge.probe", "forge.discovery", "forge.group-hierarchy", "forge.repository-create", "forge.repository-identity", "forge.pipeline-create");
     }
-    @Override public List<String> apiProfiles() { return List.of("gitlab-rest-v4", "gitlab-graphql-pipeline-inputs"); }
+    @Override public List<String> apiProfiles() { return List.of("gitlab-rest-v4", "gitlab-graphql-merge-requests", "gitlab-graphql-pipeline-inputs"); }
     @Override public List<CredentialField> credentialFields() { return shared.credentialFields(); }
     @Override public URI normalizeBaseUrl(URI value) { return shared.normalizeBaseUrl(value); }
     @Override public Map<String,String> validateCredentials(CredentialRequest target, Map<String,String> fields) {

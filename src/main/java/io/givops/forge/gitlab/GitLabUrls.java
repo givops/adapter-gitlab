@@ -13,6 +13,7 @@ final class GitLabUrls {
     private static final HexFormat HEX = HexFormat.of().withUpperCase();
     private final URI base;
     private final String api;
+    private final URI graphql;
 
     GitLabUrls(URI base) {
         if (!safeAuthority(base) || base.getRawQuery() != null || base.getRawFragment() != null
@@ -21,13 +22,19 @@ final class GitLabUrls {
         }
         this.base = base;
         String path = base.getRawPath();
-        this.api = origin(base) + (path.endsWith("/") ? path.substring(0, path.length() - 1) : path) + "/api/v4";
+        String root = origin(base) + (path.endsWith("/") ? path.substring(0, path.length() - 1) : path);
+        this.api = root + "/api/v4";
+        this.graphql = URI.create(root + "/api/graphql");
     }
 
     URI uri(String path, Map<String, String> filters, int perPage, int page) {
         var query = new StringBuilder();
         filters.forEach((key, value) -> query.append(encode(key)).append('=').append(encode(value)).append('&'));
         return URI.create(api + path + "?" + query + "per_page=" + perPage + "&page=" + page);
+    }
+
+    URI graphql() {
+        return graphql;
     }
 
     URI metadata() {

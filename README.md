@@ -169,6 +169,30 @@ Preserves open merge requests, commit associations and their cache precedence,
 current merge-request head pipelines, branch pipelines selected by exact ref/SHA,
 discussions, approvals, connection probes and explicit pipeline commands.
 Provider lifecycle, conflict and CI states are normalized in this library.
+
+REST exposes head pipelines, discussions and approvals one merge request at a time, and
+branch pipelines one branch at a time. With a token, a refresh reads them together through
+`POST /api/graphql`, for up to 50 merge requests and 8 branches per request. The query is
+read-only, its complexity stays below GitLab's default limit for authenticated queries,
+and refs and SHAs are sent as variables. The merge status comes from the same query,
+because GitLab may serve the merge request list from a cache that keeps an older status.
+REST remains the source of the merge request list and commit associations, and still reads
+individually:
+
+- merge requests from forks or other projects, whose state, update time or head SHA changed
+  since the list was read, or whose merge status is unsettled or has no verified REST name;
+- the detail of merge requests without a GraphQL head pipeline, because REST also exposes a
+  last pipeline that ran for an older commit;
+- the detail of merge requests in conflict, because GitLab checks again whether a change of
+  the target branch removed the conflict only when that detail is read;
+- values that GitLab leaves out, and branches whose first five pipelines belong to tags;
+- one branch without a pipeline when no pipeline was readable, because GraphQL hides
+  pipelines from a token that may not read them;
+- everything, when GraphQL is refused, absent, incompatible, failing or too slow. A rate
+  limit or an exhausted request budget ends the refresh instead.
+
+GraphQL reports pipeline times in whole seconds.
+
 The optional `forge.open-change-requests` port reads only the paginated project
 `GET /projects/:id/merge_requests` collection with `state=opened`, `scope=all`
 and `wip=no`, across every target branch. The native `wip` filter supports older
@@ -219,6 +243,7 @@ credentials; there is no cross-tenant version or permission cache.
 | Product | API used | Behavior |
 | --- | --- | --- |
 | GitLab 17 | REST v4 issues, project milestones, projects, merge requests, pipelines | Common read/create endpoints plus bounded browser list/detail/Markdown content; native fixtures and HTTP contracts |
+| GitLab 17 and newer | `projects.mergeRequests` and `projects.pipelines` GraphQL queries | Grouped forge reads with a token; REST v4 replaces them when a field or the endpoint is unavailable |
 | GitLab 17.0–17.9 | Pipeline input schema | Rejected after version detection before GraphQL/input mutation |
 | GitLab 17.10+ | `ciPipelineCreationInputs`, pipeline `inputs` | Remote feature flag/schema must permit the feature |
 | GitLab 18.1+ and 19 | Same REST v4 plus pipeline input schema | Pipeline `inputs` is generally available; project permissions still apply |
