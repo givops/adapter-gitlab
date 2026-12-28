@@ -183,8 +183,8 @@ individually:
   since the list was read, or whose merge status is unsettled or has no verified REST name;
 - the detail of merge requests without a GraphQL head pipeline, because REST also exposes a
   last pipeline that ran for an older commit;
-- the detail of merge requests in conflict, because GitLab checks again whether a change of
-  the target branch removed the conflict only when that detail is read;
+- the detail of open merge requests whose conflict check is outdated, because GitLab repeats
+  that check only when the detail is read;
 - values that GitLab leaves out, and branches whose first five pipelines belong to tags;
 - one branch without a pipeline when no pipeline was readable, because GraphQL hides
   pipelines from a token that may not read them;
@@ -192,6 +192,19 @@ individually:
   limit or an exhausted request budget ends the refresh instead.
 
 GraphQL reports pipeline times in whole seconds.
+
+`detailed_merge_status` names a single obstacle, so a missing approval or a draft hides a
+conflict. The conflict signal therefore comes from GitLab's own conflict check: `merge_status`
+in REST, `mergeStatusEnum` in GraphQL. It is `CONFLICT` for `cannot_be_merged`, and for
+`cannot_be_merged_recheck` because the last completed check found a conflict. That conflict
+also stays when reading the detail starts the new check for the same commit. The signal is
+`CLEAR` only for `can_be_merged`, and `UNKNOWN` while a check is already running or has never
+run: GitLab then no longer tells its last result. GitLab repeats an outdated check only for a
+token with at least the Developer role.
+
+GitLab also fails this check when there is nothing to compare. A merge request without commits
+is therefore `UNKNOWN`. One whose target branch no longer exists is a `CONFLICT`, as in GitLab,
+unless `detailed_merge_status` names the missing branch (`commits_status`).
 
 The optional `forge.open-change-requests` port reads only the paginated project
 `GET /projects/:id/merge_requests` collection with `state=opened`, `scope=all`
@@ -201,6 +214,9 @@ Returned rows are also filtered locally using `draft` and legacy
 `work_in_progress`; an open row without either draft flag fails the read. This read makes
 no metadata, detail, pipeline, association, discussion or approval requests and
 keeps pipeline and CI coverage unknown even if the collection embeds a pipeline.
+Its conflict signal comes from the list alone, which does not tell whether a merge request has
+commits: one without commits is a `CONFLICT` here when another obstacle hides `commits_status`.
+This read does not make GitLab repeat an outdated check either.
 Authenticated discovery and the optional `forge.group-hierarchy` capability support
 **Self-Managed and SaaS** hosting. Dedicated and unknown hosting do not advertise
 discovery. Project and group discovery remain independently available; a denied

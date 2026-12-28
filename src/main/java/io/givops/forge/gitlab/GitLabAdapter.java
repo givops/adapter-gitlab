@@ -13,6 +13,7 @@ import io.givops.forge.model.ForgeModels.CapabilityState;
 import io.givops.forge.model.ForgeModels.CommitAssociations;
 import io.givops.forge.model.ForgeModels.ChangeRequest;
 import io.givops.forge.model.ForgeModels.ChangeRequestKey;
+import io.givops.forge.model.ForgeModels.ConflictState;
 import io.givops.forge.model.ForgeModels.Pipeline;
 import io.givops.forge.model.ForgeModels.PipelineCoverage;
 import io.givops.forge.model.ForgeModels.PipelineCoverageState;
@@ -34,6 +35,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.regex.Pattern;
@@ -50,6 +52,7 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
     private static final Pattern FULL_SHA = Pattern.compile("(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})");
     private static final String HEADS = "refs/heads/";
     private static final String UNKNOWN = "UNKNOWN";
+    private static final Set<String> CHECKING = Set.of("preparing", "unchecked", "checking");
     private static final int PAGE_SIZE = 100;
     private static final int PIPELINE_PAGE_SIZE = 20;
     private final ForgeProperties limits;
@@ -207,9 +210,7 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
                         var listed = changeRequests.get(key);
                         var current = entry.getValue();
                         if (!sameVersion(listed.value(), current)) continue;
-                        // GitLab keeps reporting a conflict that a change of the target branch has removed, until
-                        // someone reads the merge request itself.
-                        if (current.headPipeline() == null || "conflict".equals(current.mergeStatus())) {
+                        if (current.headPipeline() == null || current.conflictOutdated()) {
                             unconfirmed.put(key, current);
                             continue;
                         }
@@ -232,7 +233,9 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
             }
             for (var entry : unconfirmed.entrySet()) {
                 // This fails when the token may not read pipelines.
-                changeRequests.put(entry.getKey(), withGroupedSignals(readMrDetail(changeRequests.get(entry.getKey())), entry.getValue()));
+                var current = entry.getValue();
+                changeRequests.put(entry.getKey(), withGroupedSignals(readMrDetail(changeRequests.get(entry.getKey()),
+                        current.mergeStatus(), current.conflict()), current));
                 pipelinesReadable = true;
             }
             // GraphQL hides pipelines from a token that may not read them, while REST refuses. Unless pipelines proved to
@@ -249,8 +252,10 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
         private SeenMergeRequest withGroupedSignals(SeenMergeRequest detail, GitLabGroupedReads.MergeRequest current) {
             ChangeRequest change = detail.value();
             if (!"opened".equals(change.state()) || !sameVersion(change, current)) return detail;
+            var read = change.taskSignals();
             return new SeenMergeRequest(change.withTaskSignals(GitLabPayload.signals(current.unresolvedDiscussions(),
-                    current.approvedBy(), true, change.taskSignals().mergeStatus(), change.headPipeline())), detail.source(), true, true);
+                    current.approvedBy(), true, read.mergeStatus(), read.conflictState(), change.headPipeline())),
+                    detail.source(), true, true);
         }
 
         private boolean groupable(SeenMergeRequest observed) {
@@ -276,8 +281,10 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
             String path = GitLabUrls.project(change.key().providerRepositoryId()) + "/merge_requests/" + change.key().localId();
             Integer unresolved = unresolvedDiscussions(path + "/discussions");
             Set<String> approved = approvals(path + "/approvals");
-            String status = change.taskSignals() == null ? null : change.taskSignals().mergeStatus();
-            return change.withTaskSignals(GitLabPayload.signals(unresolved, approved, approved != null, status, change.headPipeline()));
+            var listed = change.taskSignals();
+            return change.withTaskSignals(GitLabPayload.signals(unresolved, approved, approved != null,
+                    listed == null ? null : listed.mergeStatus(), listed == null ? ConflictState.UNKNOWN : listed.conflictState(),
+                    change.headPipeline()));
         }
 
         private Integer unresolvedDiscussions(String path) {
@@ -409,6 +416,12 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
         }
 
         private SeenMergeRequest readMrDetail(SeenMergeRequest observed) {
+            var known = observed.value().taskSignals();
+            return known == null ? readMrDetail(observed, null, ConflictState.UNKNOWN)
+                    : readMrDetail(observed, known.mergeStatus(), known.conflictState());
+        }
+
+        private SeenMergeRequest readMrDetail(SeenMergeRequest observed, String knownStatus, ConflictState knownConflict) {
             ChangeRequestKey key = observed.value().key();
             // Only this field identifies GitLab's current MR head pipeline. The newest item in
             // pipeline history may be stale, and a merged-results head may use a synthetic SHA.
@@ -420,6 +433,15 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
                 throw GitLabErrors.invalidResponse();
             }
             record("mergeRequestPipelines", CapabilityState.AVAILABLE, "merge_request_detail_head_pipeline");
+            // This read makes GitLab repeat an outdated conflict check, whose result only the next refresh sees. Until
+            // then a known conflict stays, but its absence is no longer certain.
+            ChangeRequest change = result.value();
+            if (knownConflict == ConflictState.CONFLICT && change.taskSignals() != null
+                    && CHECKING.contains(Objects.requireNonNullElse(change.taskSignals().mergeStatus(), ""))
+                    && Objects.equals(observed.value().sha(), change.sha()) && !GitLabPayload.withoutCommits(detail)) {
+                return new SeenMergeRequest(change.withTaskSignals(GitLabPayload.signals(null, Set.of(), false, knownStatus,
+                        knownConflict, change.headPipeline())), result.source(), true);
+            }
             return result;
         }
 

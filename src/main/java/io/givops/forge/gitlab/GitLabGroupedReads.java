@@ -2,6 +2,7 @@ package io.givops.forge.gitlab;
 
 import io.givops.forge.model.ForgeException;
 import io.givops.forge.model.ForgeModels.Branch;
+import io.givops.forge.model.ForgeModels.ConflictState;
 import io.givops.forge.model.ForgeModels.Pipeline;
 import io.givops.forge.model.ForgeModels.PipelineKey;
 import io.givops.forge.port.ForgeRequestGate;
@@ -40,7 +41,8 @@ final class GitLabGroupedReads {
     private static final String PIPELINE_FIELDS =
             "fragment P on Pipeline{id status ref refPath sha source path createdAt updatedAt}";
     private static final String MERGE_REQUEST_FIELDS = "mergeRequests(iids:$iids,first:" + MERGE_REQUESTS + "){nodes{"
-            + "iid state updatedAt diffHeadSha detailedMergeStatus resolvableDiscussionsCount resolvedDiscussionsCount "
+            + "iid state updatedAt diffHeadSha mergeStatusEnum commitCount detailedMergeStatus "
+            + "resolvableDiscussionsCount resolvedDiscussionsCount "
             + "approvedBy(first:" + APPROVALS + "){nodes{id} pageInfo{hasNextPage}} headPipeline{...P project{id}}}}";
 
     // GraphQL and REST name a few statuses differently. Others, including those that GitLab is still computing until
@@ -65,8 +67,17 @@ final class GitLabGroupedReads {
     }
 
     /** GraphQL shows no head pipeline when the last one ran for an older commit. REST does: null means unknown here. */
-    record MergeRequest(String state, Instant updatedAt, String sha, String mergeStatus, int unresolvedDiscussions,
-                        Set<String> approvedBy, Pipeline headPipeline) {}
+    record MergeRequest(String state, Instant updatedAt, String sha, String conflictCheck, boolean withoutCommits,
+                        String mergeStatus, int unresolvedDiscussions, Set<String> approvedBy, Pipeline headPipeline) {
+        ConflictState conflict() {
+            return withoutCommits ? ConflictState.UNKNOWN : GitLabPayload.conflict(conflictCheck, mergeStatus);
+        }
+
+        /** GitLab repeats an outdated conflict check only when someone reads the merge request itself. */
+        boolean conflictOutdated() {
+            return "opened".equals(state) && !"can_be_merged".equals(conflictCheck) && !"cannot_be_merged".equals(conflictCheck);
+        }
+    }
 
     /** A branch maps to null when GitLab reports no pipeline for its exact ref and SHA. */
     record Result(Map<String, MergeRequest> mergeRequests, Map<Branch, Pipeline> branches, Instant observedAt) {}
@@ -149,6 +160,9 @@ final class GitLabGroupedReads {
         String state = GitLabPayload.text(row, "state", true).toLowerCase(Locale.ROOT);
         String mergeStatus = MERGE_STATUSES.get(Objects.requireNonNullElse(
                 GitLabPayload.text(row, "detailedMergeStatus", false), ""));
+        // These values have the same names in REST.
+        String conflictCheck = Objects.requireNonNullElse(GitLabPayload.text(row, "mergeStatusEnum", false), "")
+                .toLowerCase(Locale.ROOT);
         if ("opened".equals(state) && mergeStatus == null || resolvable == null || resolved == null || resolved > resolvable || updatedAt == null || sha == null
                 || GitLabPayload.missing(approvals) || hasNextPage(approvals)) {
             return null;
@@ -165,7 +179,8 @@ final class GitLabGroupedReads {
             gate.acceptedObjects(1);
             pipeline = pipeline(head, id(head.get("project"), PROJECT_ID), site, observedAt);
         }
-        return new MergeRequest(state, updatedAt, sha, mergeStatus, resolvable - resolved, Set.copyOf(approvedBy), pipeline);
+        return new MergeRequest(state, updatedAt, sha, conflictCheck, Integer.valueOf(0).equals(count(row, "commitCount")),
+                mergeStatus, resolvable - resolved, Set.copyOf(approvedBy), pipeline);
     }
 
     private void branch(JsonNode connection, Branch branch, String projectId, URI site, Instant observedAt,

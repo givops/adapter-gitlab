@@ -19,6 +19,8 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import tools.jackson.databind.json.JsonMapper;
@@ -127,9 +129,31 @@ class GitLabContractTest {
         assertThat(GitLabPayload.lifecycle("merged")).isEqualTo(ChangeRequestLifecycle.MERGED);
         assertThat(GitLabPayload.lifecycle("closed")).isEqualTo(ChangeRequestLifecycle.CLOSED);
         assertThat(GitLabPayload.lifecycle("future-state")).isEqualTo(ChangeRequestLifecycle.UNKNOWN);
-        var signals = GitLabPayload.signals(2, java.util.Set.of("1"), true, "conflict", null);
+        var signals = GitLabPayload.signals(2, java.util.Set.of("1"), true, "conflict", ConflictState.CONFLICT, null);
         assertThat(signals.conflictState()).isEqualTo(ConflictState.CONFLICT);
         assertThat(signals.ciSummary().state()).isEqualTo(CiState.UNKNOWN);
+    }
+    @ParameterizedTest
+    @CsvSource(nullValues = "-", value = {
+            "cannot_be_merged,         not_approved,         CONFLICT",
+            "cannot_be_merged,         draft_status,         CONFLICT",
+            "cannot_be_merged,         conflict,             CONFLICT",
+            "cannot_be_merged,         cannot_be_merged,     CONFLICT",
+            "cannot_be_merged_recheck, not_approved,         CONFLICT",
+            "can_be_merged,            not_approved,         CLEAR",
+            "can_be_merged,            need_rebase,          CLEAR",
+            "can_be_merged,            mergeable,            CLEAR",
+            "can_be_merged,            can_be_merged,        CLEAR",
+            "can_be_merged,            conflict,             UNKNOWN",
+            "cannot_be_merged,         commits_status,       UNKNOWN",
+            "unchecked,                unchecked,            UNKNOWN",
+            "unchecked,                not_approved,         UNKNOWN",
+            "checking,                 checking,             UNKNOWN",
+            "future_status,            mergeable,            UNKNOWN",
+            "-,                        mergeable,            UNKNOWN",
+            "-,                        -,                    UNKNOWN"})
+    void findsAConflictBehindAnyOtherObstacle(String conflictCheck, String detailedStatus, ConflictState expected) {
+        assertThat(GitLabPayload.conflict(conflictCheck, detailedStatus)).isEqualTo(expected);
     }
     private ApplicationContextRunner runner() {
         return new ApplicationContextRunner().withConfiguration(AutoConfigurations.of(GitLabConfiguration.class))
