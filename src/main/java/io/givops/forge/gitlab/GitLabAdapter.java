@@ -28,6 +28,7 @@ import io.givops.forge.port.OpenChangeRequestReader;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -55,6 +56,7 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
     private final GitLabTransport transport;
     private final ObjectReader json;
     private final Clock clock;
+    private final GitLabGroupedReads groupedReads;
 
     GitLabAdapter(ForgeProperties limits, GitLabTransport transport, JsonMapper mapper, Clock clock) {
         this.limits = limits;
@@ -62,6 +64,7 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
         this.clock = clock;
         json = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .with(StreamReadFeature.STRICT_DUPLICATE_DETECTION);
+        groupedReads = new GitLabGroupedReads(transport, mapper, json, clock);
     }
 
     @Override
@@ -118,6 +121,8 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
         private final String projectPath;
         private final Map<String, Capability> operations = new LinkedHashMap<>();
         private final Map<ChangeRequestKey, SeenMergeRequest> changeRequests = new LinkedHashMap<>();
+        private final Map<Branch, Pipeline> groupedBranches = new LinkedHashMap<>();
+        private String projectId;
         private int edges;
 
         private Read(Source source, Map<String, CachedAssociations> cachedAssociations, ForgeRequestGate gate,
@@ -127,6 +132,7 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
             this.access = access;
             urls = new GitLabUrls(source.baseUrl());
             projectPath = GitLabUrls.project(source.projectId());
+            projectId = source.projectId().matches("[1-9][0-9]*") ? source.projectId() : null;
         }
 
         private List<ChangeRequest> openChangeRequests() {
@@ -156,6 +162,7 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
             for (String sha : selection.commitShas()) {
                 associations.add(associations(sha));
             }
+            readGrouped(selection.branches());
             for (var entry : changeRequests.entrySet()) {
                 SeenMergeRequest observed = entry.getValue();
                 if (!observed.hasHeadPipelineField()
@@ -165,10 +172,12 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
             }
             var branches = new ArrayList<BranchPipeline>();
             for (Branch branch : selection.branches()) {
-                branches.add(branchPipeline(branch, null));
+                branches.add(groupedBranches.containsKey(branch)
+                        ? new BranchPipeline(branch.ref(), branch.sha(), groupedBranches.get(branch))
+                        : branchPipeline(branch, null));
             }
             var observedChanges = changeRequests.values().stream()
-                    .map(SeenMergeRequest::value).map(this::withTaskSignals).toList();
+                    .map(observed -> observed.complete() ? observed.value() : withTaskSignals(observed.value())).toList();
             unknownIfUnobserved("commitAssociations");
             unknownIfUnobserved("mergeRequestPipelines");
             unknownIfUnobserved("branchPipelines");
@@ -176,6 +185,90 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
             var capabilities = new Capabilities("GitLab", metadata.version(), metadata.edition(),
                     access.hosting().name(), metadata.tier(), operations, clock.instant());
             return new Snapshot(capabilities, observedChanges, associations, branches);
+        }
+
+        /** Completes what it can with few requests. Everything it leaves incomplete is then read with REST, one at a time. */
+        private void readGrouped(List<Branch> selected) {
+            if (projectId == null || access.token() == null || access.token().isBlank()) return;
+            var pending = changeRequests.values().stream().filter(this::groupable)
+                    .map(observed -> observed.value().key().localId()).toList();
+            var branches = selected.stream().distinct().filter(GitLabAdapter::validBranch).toList();
+            if (pending.size() + branches.size() < 2) return;
+            var unconfirmed = new LinkedHashMap<ChangeRequestKey, GitLabGroupedReads.MergeRequest>();
+            var branchesWithoutPipeline = new ArrayList<Branch>();
+            boolean pipelinesReadable = false;
+            try {
+                for (int start = 0, from = 0; start < pending.size() || from < branches.size();
+                        start += GitLabGroupedReads.MERGE_REQUESTS, from += GitLabGroupedReads.BRANCHES) {
+                    var result = groupedReads.read(urls, projectId, slice(pending, start, GitLabGroupedReads.MERGE_REQUESTS),
+                            slice(branches, from, GitLabGroupedReads.BRANCHES), access.token(), gate);
+                    for (var entry : result.mergeRequests().entrySet()) {
+                        var key = new ChangeRequestKey(projectId, entry.getKey());
+                        var listed = changeRequests.get(key);
+                        var current = entry.getValue();
+                        if (!sameVersion(listed.value(), current)) continue;
+                        // GitLab keeps reporting a conflict that a change of the target branch has removed, until
+                        // someone reads the merge request itself.
+                        if (current.headPipeline() == null || "conflict".equals(current.mergeStatus())) {
+                            unconfirmed.put(key, current);
+                            continue;
+                        }
+                        changeRequests.put(key, new SeenMergeRequest(GitLabPayload.complete(listed.value(), current,
+                                result.observedAt()), listed.source(), true, true));
+                        record("mergeRequestPipelines", CapabilityState.AVAILABLE, "graphql_merge_request_head_pipeline");
+                        pipelinesReadable = true;
+                    }
+                    for (var entry : result.branches().entrySet()) {
+                        if (entry.getValue() == null) {
+                            branchesWithoutPipeline.add(entry.getKey());
+                        } else {
+                            complete(entry.getKey(), entry.getValue());
+                            pipelinesReadable = true;
+                        }
+                    }
+                }
+            } catch (ForgeException failure) {
+                if (!GitLabGroupedReads.unavailable(failure)) throw failure;
+            }
+            for (var entry : unconfirmed.entrySet()) {
+                // This fails when the token may not read pipelines.
+                changeRequests.put(entry.getKey(), withGroupedSignals(readMrDetail(changeRequests.get(entry.getKey())), entry.getValue()));
+                pipelinesReadable = true;
+            }
+            // GraphQL hides pipelines from a token that may not read them, while REST refuses. Unless pipelines proved to
+            // be readable, let REST confirm the first absence: a missing permission must not look like a missing pipeline.
+            if (!pipelinesReadable && !branchesWithoutPipeline.isEmpty()) {
+                var first = branchesWithoutPipeline.removeFirst();
+                var pipeline = branchPipeline(first, null).pipeline();
+                groupedBranches.put(first, pipeline);
+                if (pipeline != null) return;
+            }
+            branchesWithoutPipeline.forEach(branch -> complete(branch, null));
+        }
+
+        private SeenMergeRequest withGroupedSignals(SeenMergeRequest detail, GitLabGroupedReads.MergeRequest current) {
+            ChangeRequest change = detail.value();
+            if (!"opened".equals(change.state()) || !sameVersion(change, current)) return detail;
+            return new SeenMergeRequest(change.withTaskSignals(GitLabPayload.signals(current.unresolvedDiscussions(),
+                    current.approvedBy(), true, change.taskSignals().mergeStatus(), change.headPipeline())), detail.source(), true, true);
+        }
+
+        private boolean groupable(SeenMergeRequest observed) {
+            ChangeRequest listed = observed.value();
+            return !observed.hasHeadPipelineField() && projectId.equals(listed.key().providerRepositoryId())
+                    && projectId.equals(listed.sourceProjectId()) && projectId.equals(listed.targetProjectId())
+                    && listed.sha() != null && listed.updatedAt() != null;
+        }
+
+        private boolean sameVersion(ChangeRequest listed, GitLabGroupedReads.MergeRequest current) {
+            // GraphQL reports whole seconds.
+            return listed.state().equals(current.state()) && listed.sha().equalsIgnoreCase(current.sha())
+                    && listed.updatedAt().truncatedTo(ChronoUnit.SECONDS).equals(current.updatedAt().truncatedTo(ChronoUnit.SECONDS));
+        }
+
+        private void complete(Branch branch, Pipeline pipeline) {
+            groupedBranches.put(branch, pipeline);
+            record("branchPipelines", CapabilityState.AVAILABLE, "graphql_exact_ref_sha_pipelines");
         }
 
         private ChangeRequest withTaskSignals(ChangeRequest change) {
@@ -256,6 +349,8 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
                 if (!"opened".equals(mr.value().state())) {
                     throw GitLabErrors.invalidResponse();
                 }
+                // The list only holds merge requests of this project, whose configured id may be its path.
+                if (projectId == null) projectId = mr.value().key().providerRepositoryId();
                 merge(mr);
             });
             record("openMergeRequests", CapabilityState.AVAILABLE, "open_merge_requests_endpoint");
@@ -330,7 +425,7 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
 
         private BranchPipeline branchPipeline(Branch branch, String expectedProjectId) {
             requireSha(branch.sha());
-            if (branch.ref() == null || !branch.ref().startsWith(HEADS) || branch.ref().length() <= HEADS.length()) {
+            if (!validBranch(branch)) {
                 throw GitLabErrors.invalidConfiguration();
             }
             String shortRef = branch.ref().substring(HEADS.length());
@@ -424,6 +519,15 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
         }
     }
 
+    private static <T> List<T> slice(List<T> items, int start, int size) {
+        return start >= items.size() ? List.of() : items.subList(start, Math.min(items.size(), start + size));
+    }
+
+    private static boolean validBranch(Branch branch) {
+        return branch.sha() != null && FULL_SHA.matcher(branch.sha()).matches()
+                && branch.ref() != null && branch.ref().startsWith(HEADS) && branch.ref().length() > HEADS.length();
+    }
+
     private static void requireSha(String sha) {
         if (sha == null || !FULL_SHA.matcher(sha).matches()) {
             throw GitLabErrors.invalidConfiguration();
@@ -438,6 +542,10 @@ public final class GitLabAdapter implements ForgeAdapter, OpenChangeRequestReade
     }
 
     private enum Observation { CACHE, ASSOCIATION, OPEN }
-    private record SeenMergeRequest(ChangeRequest value, Observation source, boolean hasHeadPipelineField) {}
+    private record SeenMergeRequest(ChangeRequest value, Observation source, boolean hasHeadPipelineField, boolean complete) {
+        private SeenMergeRequest(ChangeRequest value, Observation source, boolean hasHeadPipelineField) {
+            this(value, source, hasHeadPipelineField, false);
+        }
+    }
     private record Metadata(String version, String edition, String tier) {}
 }
