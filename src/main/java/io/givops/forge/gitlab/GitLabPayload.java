@@ -18,6 +18,7 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import tools.jackson.databind.JsonNode;
 
@@ -36,8 +37,9 @@ final class GitLabPayload {
         }
         JsonNode head = observePipeline ? node.get("head_pipeline") : null;
         String state = text(node, "state", true);
+        String conflictCheck = text(node, "merge_status", false);
         String mergeStatus = text(node, "detailed_merge_status", false);
-        if (mergeStatus == null) mergeStatus = text(node, "merge_status", false);
+        if (mergeStatus == null) mergeStatus = conflictCheck;
         return new ChangeRequest(new ChangeRequestKey(id(node, "project_id", true), id(node, "iid", true)),
                 id(node, "id", true), text(node, "web_url", false), text(node, "title", true),
                 text(node, "description", false), state, Boolean.TRUE.equals(draft),
@@ -49,7 +51,8 @@ final class GitLabPayload {
                 instant(node, "created_at"), instant(node, "updated_at"), instant(node, "merged_at"),
                 instant(node, "closed_at"), missing(head) ? null : pipeline(head, observedAt), observedAt,
                 "opened".equals(state) ? signals(null, Set.of(), false, mergeStatus,
-                        missing(head) ? null : pipeline(head, observedAt), observePipeline) : null,
+                        withoutCommits(node) ? ConflictState.UNKNOWN : conflict(conflictCheck, mergeStatus), missing(head) ? null : pipeline(head, observedAt),
+                        observePipeline) : null,
                 lifecycle(state), List.of(), List.of(), observePipeline
                         ? new PipelineCoverage(PipelineCoverageState.OBSERVED, "gitlab_head_pipeline")
                         : new PipelineCoverage(PipelineCoverageState.UNKNOWN, "not_observed"));
@@ -63,7 +66,7 @@ final class GitLabPayload {
                 listed.assignees(), listed.reviewers(), listed.labels(), listed.createdAt(), listed.updatedAt(),
                 listed.mergedAt(), listed.closedAt(), current.headPipeline(), observedAt,
                 "opened".equals(listed.state()) ? signals(current.unresolvedDiscussions(), current.approvedBy(), true,
-                        current.mergeStatus(), current.headPipeline()) : null,
+                        current.mergeStatus(), current.conflict(), current.headPipeline()) : null,
                 listed.lifecycle(), listed.pipelines(), listed.pipelineCandidates(), listed.pipelineCoverage());
     }
 
@@ -76,17 +79,37 @@ final class GitLabPayload {
         };
     }
 
-    static TaskSignals signals(Integer unresolved, Set<String> approved, boolean approvalsKnown, String mergeStatus, Pipeline pipeline) {
-        return signals(unresolved, approved, approvalsKnown, mergeStatus, pipeline, true);
+    /**
+     * The detailed status names one obstacle at a time: a missing approval, for example, hides a conflict. Only GitLab's
+     * own conflict check tells whether there is one. Until GitLab repeats that check, its last result was a conflict.
+     * GitLab also fails the check, without comparing anything, when there is no commit or no branch to compare.
+     */
+    static ConflictState conflict(String conflictCheck, String detailedStatus) {
+        if ("commits_status".equals(detailedStatus)) return ConflictState.UNKNOWN;
+        return switch (Objects.requireNonNullElse(conflictCheck, "")) {
+            case "cannot_be_merged", "cannot_be_merged_recheck" -> ConflictState.CONFLICT;
+            // Both together mean that GitLab has not compared the last push yet.
+            case "can_be_merged" -> "conflict".equals(detailedStatus) ? ConflictState.UNKNOWN : ConflictState.CLEAR;
+            default -> ConflictState.UNKNOWN;
+        };
+    }
+
+    /** Another obstacle can hide this one too. Only the detail of a merge request tells: the list has no diff_refs. */
+    static boolean withoutCommits(JsonNode node) {
+        JsonNode diff = node.get("diff_refs");
+        if (missing(diff)) return false;
+        String base = text(diff, "base_sha", false);
+        return base != null && base.equals(text(diff, "head_sha", false));
+    }
+
+    static TaskSignals signals(Integer unresolved, Set<String> approved, boolean approvalsKnown, String mergeStatus,
+                               ConflictState conflict, Pipeline pipeline) {
+        return signals(unresolved, approved, approvalsKnown, mergeStatus, conflict, pipeline, true);
     }
 
     private static TaskSignals signals(Integer unresolved, Set<String> approved, boolean approvalsKnown,
-                                       String mergeStatus, Pipeline pipeline, boolean observePipeline) {
-        ConflictState conflict = mergeStatus == null ? ConflictState.UNKNOWN : switch (mergeStatus) {
-            case "cannot_be_merged", "conflict" -> ConflictState.CONFLICT;
-            case "can_be_merged", "mergeable" -> ConflictState.CLEAR;
-            default -> ConflictState.UNKNOWN;
-        };
+                                       String mergeStatus, ConflictState conflict, Pipeline pipeline,
+                                       boolean observePipeline) {
         CiState ci = pipeline == null ? CiState.UNKNOWN : switch (pipeline.status()) {
             case "success" -> CiState.SUCCESS;
             case "failed", "canceled" -> CiState.FAILED;

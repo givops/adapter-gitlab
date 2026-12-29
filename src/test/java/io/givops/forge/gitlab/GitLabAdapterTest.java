@@ -571,7 +571,8 @@ class GitLabAdapterTest {
         assertThat(request.method()).isEqualTo("POST");
         assertThat(request.headers().firstValue("PRIVATE-TOKEN")).contains(TOKEN);
         assertThat(graphql).singleElement().satisfies(body -> {
-            assertThat(body.path("query").stringValue()).doesNotContain("main").doesNotContain("old").doesNotContain("mutation");
+            assertThat(body.path("query").stringValue()).contains("mergeStatusEnum commitCount")
+                    .doesNotContain("main").doesNotContain("old").doesNotContain("mutation");
             assertThat(body.path("variables").path("id").get(0).stringValue()).isEqualTo("gid://gitlab/Project/10");
             assertThat(body.path("variables").path("r0").stringValue()).isEqualTo("main");
             assertThat(body.path("variables").path("s1").stringValue()).isEqualTo(OTHER_SHA);
@@ -775,13 +776,97 @@ class GitLabAdapterTest {
                 new ArrayList<>(), body -> new Reply(grouped(
                         groupedMr(1, "opened", 0, 0, "", groupedPipeline(21, "main", "refs/heads/main", "SUCCESS", true)) + ","
                                 + groupedMr(2, "opened", 3, 1, "{\"id\":\"gid://gitlab/User/12\"}",
-                                groupedPipeline(22, "main", "refs/heads/main", "SUCCESS", true)).replace("\"MERGEABLE\"", "\"CONFLICT\""), "")),
+                                groupedPipeline(22, "main", "refs/heads/main", "SUCCESS", true))
+                                .replace("CAN_BE_MERGED", "CANNOT_BE_MERGED_RECHECK").replace("MERGEABLE", "CONFLICT"), "")),
                 Map.of(2L, pipeline(10, 22, "main", SHA)));
         var change = adapter(fixture).read(input(BASE, true, List.of(), List.of(), Map.of()), new Gate()).changeRequests().getLast();
         assertThat(change.taskSignals().mergeStatus()).isEqualTo("mergeable");
         assertThat(change.taskSignals().conflictState()).isEqualTo(ConflictState.CLEAR);
         assertThat(change.taskSignals().unresolvedDiscussionCount()).isEqualTo(2);
         assertThat(change.taskSignals().approvedProviderIds()).containsExactly("12");
+        assertThat(paths(fixture)).endsWith(API + "/projects/10/merge_requests/2").hasSize(4);
+    }
+
+    @Test
+    void reportsTheConflictThatAMissingApprovalHides() {
+        String pipeline = groupedPipeline(21, "main", "refs/heads/main", "SUCCESS", true);
+        var checks = List.of("CAN_BE_MERGED", "CANNOT_BE_MERGED", "CANNOT_BE_MERGED_RECHECK", "CHECKING", "CAN_BE_MERGED");
+        var fixture = groupedFixture("[" + IntStream.rangeClosed(1, 5).mapToObj(iid -> listed(iid, "opened", "not_approved"))
+                .collect(Collectors.joining(",")) + "]", new ArrayList<>(), body -> new Reply(grouped(
+                IntStream.rangeClosed(1, 5).mapToObj(iid -> groupedMr(iid, "opened", 0, 0, "", iid == 5 ? "null" : pipeline)
+                        .replace("MERGEABLE", "NOT_APPROVED").replace("CAN_BE_MERGED", checks.get(iid - 1)))
+                        .collect(Collectors.joining(",")), "")), Map.of(3L, "checking", 4L, "checking", 5L, "checking"));
+        var changes = adapter(fixture).read(input(BASE, true, List.of(), List.of(), Map.of()), new Gate()).changeRequests();
+        assertThat(changes).extracting(change -> change.taskSignals().conflictState()).containsExactly(
+                ConflictState.CLEAR, ConflictState.CONFLICT, ConflictState.CONFLICT, ConflictState.UNKNOWN, ConflictState.UNKNOWN);
+        assertThat(changes.subList(0, 3)).allSatisfy(change ->
+                assertThat(change.taskSignals().mergeStatus()).isEqualTo("not_approved"));
+        // GitLab already checked the first two, whose pipeline is known: only the others need their detail.
+        assertThat(paths(fixture)).endsWith(API + "/projects/10/merge_requests/3", API + "/projects/10/merge_requests/4",
+                API + "/projects/10/merge_requests/5").hasSize(6);
+    }
+
+    @Test
+    void keepsAKnownConflictWhileGitLabChecksAForkAgain() {
+        String rows = "[" + IntStream.rangeClosed(1, 4).mapToObj(iid -> listed(iid, "opened", "not_approved"))
+                .collect(Collectors.joining(",")) + "]";
+        // Without grouped reads, only the list still tells what the last completed check found.
+        var fixture = groupedFixture(rows.replace("\"source_project_id\":10", "\"source_project_id\":25")
+                        .replace("can_be_merged", "cannot_be_merged_recheck"), new ArrayList<>(),
+                body -> { throw new AssertionError("Unexpected grouped read"); },
+                Map.of(1L, "checking", 2L, "null", 3L, "pushed checking", 4L, "empty checking"));
+        var changes = adapter(fixture).read(input(BASE, true, List.of(), List.of(), Map.of()), new Gate()).changeRequests();
+        assertThat(changes).extracting(change -> change.taskSignals().conflictState()).containsExactly(
+                ConflictState.CONFLICT, ConflictState.CLEAR, ConflictState.UNKNOWN, ConflictState.UNKNOWN);
+        assertThat(changes).extracting(change -> change.taskSignals().mergeStatus())
+                .containsExactly("not_approved", "mergeable", "checking", "checking");
+        assertThat(changes).allSatisfy(change -> assertThat(change.taskSignals().unresolvedDiscussionCount()).isEqualTo(1));
+    }
+
+    @Test
+    void doesNotCallAMergeRequestWithoutCommitsAConflict() {
+        String pipeline = groupedPipeline(21, "main", "refs/heads/main", "SUCCESS", true);
+        var fixture = groupedFixture("[" + listed(1, "opened", "draft_status") + "," + listed(2, "opened", "draft_status") + "]",
+                new ArrayList<>(), body -> new Reply(grouped(IntStream.rangeClosed(1, 2).mapToObj(iid ->
+                        groupedMr(iid, "opened", 0, 0, "", iid == 1 ? pipeline : "null").replace("MERGEABLE", "DRAFT_STATUS")
+                                .replace("CAN_BE_MERGED", "CANNOT_BE_MERGED").replace("\"commitCount\":3", "\"commitCount\":0"))
+                        .collect(Collectors.joining(",")), "")), Map.of(2L, "empty"));
+        var changes = adapter(fixture).read(input(BASE, true, List.of(), List.of(), Map.of()), new Gate()).changeRequests();
+        assertThat(changes).extracting(change -> change.taskSignals().conflictState())
+                .containsExactly(ConflictState.UNKNOWN, ConflictState.UNKNOWN);
+        assertThat(paths(fixture)).endsWith(API + "/projects/10/merge_requests/2").hasSize(4);
+    }
+
+    @Test
+    void doesNotReadAMergedRequestForItsConflictCheck() {
+        var fixture = new GitLabTestFixture(request -> {
+            String path = request.uri().getRawPath();
+            if (path.equals(API + "/metadata")) return new Reply(METADATA_17);
+            if (path.equals(PROJECT + "/merge_requests")) return new Reply("[" + listed(3, "opened", "mergeable") + "]");
+            if (path.endsWith("/commits/" + SHA + "/merge_requests")) {
+                return new Reply("[" + listed(1, "merged", "not_open") + "," + listed(2, "merged", "not_open") + "]");
+            }
+            assertThat(path).isEqualTo("/git/api/graphql");
+            String pipeline = groupedPipeline(21, "main", "refs/heads/main", "SUCCESS", true);
+            return new Reply(grouped((groupedMr(1, "merged", 0, 0, "", pipeline) + "," + groupedMr(2, "merged", 0, 0, "", pipeline))
+                    .replace("MERGEABLE", "NOT_OPEN").replace("CAN_BE_MERGED", "UNCHECKED") + ","
+                    + groupedMr(3, "opened", 0, 0, "", pipeline), ""));
+        });
+        var changes = adapter(fixture).read(input(BASE, true, List.of(SHA), List.of(), Map.of()), new Gate()).changeRequests();
+        assertThat(changes).hasSize(3).allSatisfy(change -> assertThat(change.headPipeline().key().id()).isEqualTo("21"));
+        assertThat(changes).filteredOn(change -> change.taskSignals() == null).hasSize(2);
+        assertThat(fixture.requests).hasSize(4);
+    }
+
+    @Test
+    void asksTheMergeRequestItselfWhenGroupedReadsOmitTheConflictCheck() {
+        String pipeline = groupedPipeline(21, "main", "refs/heads/main", "SUCCESS", true);
+        var fixture = groupedFixture("[" + listed(1, "opened", "mergeable") + "," + listed(2, "opened", "mergeable") + "]",
+                new ArrayList<>(), body -> new Reply(grouped(groupedMr(1, "opened", 0, 0, "", pipeline) + ","
+                        + groupedMr(2, "opened", 0, 0, "", pipeline).replace("\"CAN_BE_MERGED\"", "null"), "")),
+                Map.of(2L, pipeline(10, 22, "main", SHA)));
+        var change = adapter(fixture).read(input(BASE, true, List.of(), List.of(), Map.of()), new Gate()).changeRequests().getLast();
+        assertThat(change.taskSignals().conflictState()).isEqualTo(ConflictState.CLEAR);
         assertThat(paths(fixture)).endsWith(API + "/projects/10/merge_requests/2").hasSize(4);
     }
 
@@ -856,10 +941,14 @@ class GitLabAdapterTest {
             if (matcher.matches() && restPipelines.containsKey(Long.valueOf(matcher.group(1)))) {
                 String head = restPipelines.get(Long.valueOf(matcher.group(1)));
                 String detail = listed(Integer.parseInt(matcher.group(1)), "opened", "mergeable");
-                if (head.equals("pushed")) {
-                    detail = detail.replace(SHA, OTHER_SHA);
-                    head = "null";
+                if (head.contains("checking")) detail = detail.replace("can_be_merged", "checking").replace("mergeable", "checking");
+                if (head.startsWith("pushed")) detail = detail.replace(SHA, OTHER_SHA);
+                if (head.startsWith("empty")) {
+                    detail = detail.replace("can_be_merged", "cannot_be_merged").replace("mergeable", "draft_status");
+                    detail = detail.substring(0, detail.lastIndexOf('}'))
+                            + ",\"diff_refs\":{\"base_sha\":\"" + SHA + "\",\"head_sha\":\"" + SHA + "\",\"start_sha\":\"" + SHA + "\"}}";
                 }
+                if (Pattern.matches("(empty|pushed)?\\s*(checking)?", head)) head = "null";
                 return new Reply(head.equals("denied") ? detail
                         : detail.substring(0, detail.lastIndexOf('}')) + ",\"head_pipeline\":" + head + "}");
             }
@@ -885,7 +974,7 @@ class GitLabAdapterTest {
     private static String listed(int iid, String state, String mergeStatus) {
         return mr(10, iid, state, "Listed " + iid, """
                 ,"source_project_id":10,"target_project_id":10,"sha":"%s","updated_at":"2026-11-07T06:30:15.123Z",
-                "detailed_merge_status":"%s"
+                "merge_status":"can_be_merged","detailed_merge_status":"%s"
                 """.formatted(SHA, mergeStatus));
     }
 
@@ -897,7 +986,7 @@ class GitLabAdapterTest {
 
     private static String groupedMr(int iid, String state, int resolvable, int resolved, String approvedBy, String pipeline) {
         return """
-                {"iid":"%d","state":"%s","updatedAt":"2026-11-07T06:30:15Z","diffHeadSha":"%s","detailedMergeStatus":"MERGEABLE","resolvableDiscussionsCount":%d,\
+                {"iid":"%d","state":"%s","updatedAt":"2026-11-07T06:30:15Z","diffHeadSha":"%s","mergeStatusEnum":"CAN_BE_MERGED","commitCount":3,"detailedMergeStatus":"MERGEABLE","resolvableDiscussionsCount":%d,\
                 "resolvedDiscussionsCount":%d,"approvedBy":{"nodes":[%s],"pageInfo":{"hasNextPage":false}},"headPipeline":%s}"""
                 .formatted(iid, state, SHA, resolvable, resolved, approvedBy, pipeline);
     }

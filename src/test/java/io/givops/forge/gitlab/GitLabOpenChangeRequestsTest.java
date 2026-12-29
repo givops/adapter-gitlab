@@ -12,6 +12,7 @@ import io.givops.forge.model.ChangeRequestLifecycle;
 import io.givops.forge.model.ForgeConnectionSettings.Hosting;
 import io.givops.forge.model.ForgeException;
 import io.givops.forge.model.ForgeModels.CiState;
+import io.givops.forge.model.ForgeModels.ConflictState;
 import io.givops.forge.model.ForgeModels.PipelineCoverageState;
 import io.givops.forge.model.ForgeModels.Source;
 import io.givops.forge.port.ForgeAdapter.Access;
@@ -75,7 +76,8 @@ class GitLabOpenChangeRequestsTest {
             assertThat(request.headers().firstValue("PRIVATE-TOKEN")).contains("synthetic-token");
             if (request.uri().getRawQuery().equals(QUERY + "1")) {
                 return new Reply(200, Map.of("Link", List.of("<" + ENDPOINT + "?page=2>; rel=\"next\"")),
-                        "[" + mr(1, "opened", "main", ",\"draft\":false,\"head_pipeline\":{\"invalid\":true}") + "]");
+                        "[" + mr(1, "opened", "main", ",\"draft\":false,\"merge_status\":\"cannot_be_merged\","
+                                + "\"detailed_merge_status\":\"not_approved\",\"head_pipeline\":{\"invalid\":true}") + "]");
             }
             assertThat(request.uri().getRawQuery()).isEqualTo(QUERY + "2");
             return new Reply("[" + mr(2, "opened", "release/2", ",\"work_in_progress\":false") + "]");
@@ -86,6 +88,8 @@ class GitLabOpenChangeRequestsTest {
         assertThat(fixture.requests).extracting(request -> request.uri().toString())
                 .containsExactly(ENDPOINT + "?" + QUERY + "1", ENDPOINT + "?" + QUERY + "2");
         assertThat(result).extracting(change -> change.targetBranch()).containsExactly("main", "release/2");
+        assertThat(result).extracting(change -> change.taskSignals().conflictState())
+                .containsExactly(ConflictState.CONFLICT, ConflictState.UNKNOWN);
         assertThat(result).allSatisfy(change -> {
             assertThat(change.lifecycle()).isEqualTo(ChangeRequestLifecycle.OPEN);
             assertThat(change.observedAt()).isEqualTo(NOW);
